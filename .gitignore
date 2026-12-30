@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+backend/.venv/
+.venv/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Runtime outputs & user media
+workspace/*
+!workspace/.gitkeep
+assets/videos/*.mp4
+assets/videos/*.mov
+assets/videos/*.webm
+assets/videos/*.mkv
+*.mp4
+*.wav
+*.mp3
+.DS_Store

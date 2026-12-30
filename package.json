@@ -1,0 +1,15 @@
+{
+  "name": "cinelyric-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Dark Cold Cinematic 9:16 Music Video Generator",
+  "workspaces": [
+    "remotion",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:frontend": "npm --workspace=frontend run dev",
+    "build:frontend": "npm --workspace=frontend run build",
+    "studio": "npm --workspace=remotion run studio"
+  }
+}
