@@ -46,8 +46,10 @@ export const KaraokeGlow: React.FC<Props> = ({ phrase, timeSec }) => {
           easing: Easing.out(Easing.quad),
         });
 
+        const safeEnd = Math.max(w.end, w.start + 0.12);
+        const mid = w.start + (safeEnd - w.start) * 0.5;
         const activePulse = isCurrent
-          ? interpolate(timeSec, [w.start, (w.start + w.end) * 0.5, w.end + 0.08], [1.06, 1.09, 1.02], {
+          ? interpolate(timeSec, [w.start, mid, safeEnd + 0.08], [1.06, 1.09, 1.02], {
               extrapolateLeft: 'clamp',
               extrapolateRight: 'clamp',
             })

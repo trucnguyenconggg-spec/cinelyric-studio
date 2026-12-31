@@ -256,11 +256,17 @@ def extract_or_align_lyrics(
         return [], "none"
 
     try:
+        import librosa
+        import numpy as np
+
         model = _get_model(model_size=model_size)
+        audio_16k, _ = librosa.load(str(wav_path), sr=16000, mono=True)
+        audio_16k = np.asarray(audio_16k, dtype=np.float32)
+
         if has_lyrics:
             user_lines = _split_user_lines(lyrics_text or "")
             flat_text = "\n".join(" ".join(line) for line in user_lines)
-            result = model.align(str(wav_path), flat_text, language="vi")
+            result = model.align(audio_16k, flat_text, language="vi")
             aligned_words = [
                 {
                     "word": w.word.strip(),
@@ -278,10 +284,10 @@ def extract_or_align_lyrics(
             return _distribute_lyrics_fallback(lyrics_text or "", duration, beats), "beat_fallback"
         else:
             result = model.transcribe(
-                str(wav_path),
+                audio_16k,
                 language="vi",
                 word_timestamps=True,
-                vad=True,
+                vad=False,
             )
             return _segments_to_phrases(result), "auto_transcribe"
     except Exception as exc:
