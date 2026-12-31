@@ -8,10 +8,7 @@
     "strict": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "noEmit": true,
-    "paths": {
-      "@remotion-src/*": ["../remotion/src/*"]
-    }
+    "noEmit": true
   },
-  "include": ["src", "../remotion/src"]
+  "include": ["src"]
 }

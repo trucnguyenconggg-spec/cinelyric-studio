@@ -1,267 +1,369 @@
 import {
-  CheckCircle2,
   Download,
   Film,
+  Headphones,
   Loader2,
   Music,
-  Sliders,
+  Pause,
+  Play,
+  ShieldCheck,
+  Shuffle,
   Sparkles,
   Upload,
   Video,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  DEFAULT_DEMO_TIMELINE,
-  type EffectDensity,
-  type OverlaySettings,
-  type TimelineData,
-} from '@remotion-src/types/timeline';
-import { PreviewPlayer } from './components/PreviewPlayer';
-
-type AudioPresetKey = 'clean_master' | 'cinematic_reverb' | 'slowed_reverb' | 'deep_bass';
-
-interface HealthInfo {
-  status: string;
-  ffmpeg: string | null;
-  video_assets_count: number;
-  procedural_fallback_active: boolean;
-}
-
-interface RenderStatus {
-  job_id: string;
-  status: 'idle' | 'queued' | 'rendering' | 'completed' | 'failed';
-  progress: number;
-  message: string;
-  output_url: string | null;
-  error: string | null;
-}
-
-const AUDIO_PRESETS: Array<{ key: AudioPresetKey; name: string; desc: string }> = [
-  {
-    key: 'clean_master',
-    name: 'Original + Clean Master',
-    desc: 'Treble trong, sub-bass chắc, limiter & chuẩn -14 LUFS',
-  },
-  {
-    key: 'cinematic_reverb',
-    name: 'Cinematic Reverb',
-    desc: 'Không gian reverb sâu lắng, stereo rộng, bass ấm',
-  },
-  {
-    key: 'slowed_reverb',
-    name: 'Slowed + Reverb',
-    desc: 'Giảm tốc 0.88x–0.92x kèm reverb, tự đồng bộ timestamps',
-  },
-  {
-    key: 'deep_bass',
-    name: 'Deep Bass Boost',
-    desc: 'Đẩy mạnh 60Hz–100Hz không rè, tối ưu remix/chill',
-  },
-];
-
-async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
-  const text = await res.text();
-  try {
-    return JSON.parse(text) as Record<string, unknown>;
-  } catch {
-    throw new Error(`Máy chủ trả về HTTP ${res.status}: ${text.slice(0, 120) || 'Không phải JSON'}`);
-  }
-}
+  SURROUND_PRESETS,
+  SurroundAudioEngine,
+  analyzeAudioBuffer,
+  createBuiltInDemoBuffer,
+  type AudioAnalysis,
+  type SurroundPreset,
+} from './engine/audioEngine';
+import {
+  CANVAS_H,
+  CANVAS_W,
+  VIDEO_CLIP_FILES,
+  createGrainTexture,
+  renderCinematicFrame,
+} from './engine/canvasRenderer';
+import {
+  COLOR_MOODS,
+  DEFAULT_VIETNAMESE_LYRICS,
+  FILM_TEXTURE_LABELS,
+  VISUALIZER_LABELS,
+  generateRandomMix,
+  parseLyricsToCues,
+  type ColorMood,
+  type FilmTextureMode,
+  type HookStyle,
+  type RandomMixConfig,
+  type VisualizerStyle,
+} from './engine/lyricParser';
 
 export const App: React.FC = () => {
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [audioFile, setAudioFile] = useState<File | null>(null);
-  const [isDragging, setIsDragging] = useState(false);
-  const [lyrics, setLyrics] = useState('');
-  const [audioPreset, setAudioPreset] = useState<AudioPresetKey>('cinematic_reverb');
-  const [slowedSpeed, setSlowedSpeed] = useState(0.9);
-  const [effectDensity, setEffectDensity] = useState<EffectDensity>('balanced');
-  const [fps, setFps] = useState<30 | 60>(30);
-  const [whisperModel, setWhisperModel] = useState<'base' | 'small' | 'medium'>('small');
-  const [skipWhisper, setSkipWhisper] = useState(false);
+  const [trackName, setTrackName] = useState('Đêm Lạnh Điện Ảnh (Nhạc mẫu)');
+  const [hookTitle, setHookTitle] = useState('Đêm Lạnh Điện Ảnh');
+  const [hookSubtitle, setHookSubtitle] = useState('DARK COLD EDITION');
+  const [lyrics, setLyrics] = useState(DEFAULT_VIETNAMESE_LYRICS);
 
-  const [overlays, setOverlays] = useState<OverlaySettings>({
-    film_grain: true,
-    vhs_scanlines: true,
-    cold_light_leaks: true,
-    letterbox: false,
-  });
+  const [surroundPreset, setSurroundPreset] = useState<SurroundPreset>('surround_cinema');
+  const [mix, setMix] = useState<RandomMixConfig>(() => generateRandomMix(2026));
+  const [showSafeZone, setShowSafeZone] = useState(false);
 
-  const [timeline, setTimeline] = useState<TimelineData>(DEFAULT_DEMO_TIMELINE);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportUrl, setExportUrl] = useState<string | null>(null);
+  const [exportExt, setExportExt] = useState<'mp4' | 'webm'>('webm');
+  const [videosReadyCount, setVideosReadyCount] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
 
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioEngineRef = useRef<SurroundAudioEngine | null>(null);
+  const videoElemsRef = useRef<HTMLVideoElement[]>([]);
+  const grainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number>(0);
+  const previewTimeRef = useRef<number>(0);
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer>>(new Uint8Array(128));
+  const isExportingRef = useRef(false);
+
+  const getAudioEngine = () => {
+    if (!audioEngineRef.current) {
+      audioEngineRef.current = new SurroundAudioEngine();
+    }
+    return audioEngineRef.current;
+  };
+
+  // Preload 8 sharp 9:16 Dark Cold Cinematic clips & grain texture once
   useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((data: HealthInfo) => {
-        setHealth(data);
-        if (data.video_assets_count === 0) {
-          setTimeline((prev) => ({
-            ...prev,
-            visual: { ...prev.visual, use_procedural_bg: true, video_asset_count: 0 },
-          }));
-        }
-      })
-      .catch(() => setHealth(null));
+    grainCanvasRef.current = createGrainTexture();
+    const elems: HTMLVideoElement[] = VIDEO_CLIP_FILES.map((src) => {
+      const v = document.createElement('video');
+      v.src = src;
+      v.muted = true;
+      v.loop = true;
+      v.playsInline = true;
+      v.preload = 'auto';
+      v.setAttribute('playsinline', 'true');
+      v.setAttribute('webkit-playsinline', 'true');
+      v.onloadeddata = () => {
+        setVideosReadyCount((c) => Math.min(VIDEO_CLIP_FILES.length, c + 1));
+      };
+      v.load();
+      return v;
+    });
+    videoElemsRef.current = elems;
+
+    // Load built-in 18s atmospheric demo buffer immediately so Preview works right away
+    const engine = getAudioEngine();
+    setAudioBuffer(createBuiltInDemoBuffer(engine.ctx));
+
+    return () => {
+      cancelAnimationFrame(rafRef.current);
+      engine.stop();
+      elems.forEach((v) => {
+        v.pause();
+        v.src = '';
+      });
+    };
   }, []);
 
-  // Poll render status while rendering
-  useEffect(() => {
-    if (!activeJobId || !renderStatus || !['queued', 'rendering'].includes(renderStatus.status)) {
-      return;
-    }
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/jobs/${activeJobId}/render-status`);
-        const data = (await parseJsonSafe(res)) as unknown as RenderStatus;
-        setRenderStatus(data);
-      } catch {
-        // ignore transient poll errors
-      }
-    }, 1200);
-    return () => clearInterval(timer);
-  }, [activeJobId, renderStatus?.status]);
+  const currentRate = useMemo(() => {
+    return SURROUND_PRESETS.find((p) => p.key === surroundPreset)?.rate ?? 1.0;
+  }, [surroundPreset]);
 
-  // Sync live overlay / density / fps / background mode tweaks directly into Preview timeline
-  const applyLiveTimelinePatch = (patch: Partial<TimelineData['visual']>, nextFps?: 30 | 60) => {
-    setTimeline((prev) => {
-      const updated: TimelineData = {
-        ...prev,
-        fps: nextFps ?? prev.fps,
-        visual: {
-          ...prev.visual,
-          ...patch,
-          overlays: patch.overlays ? { ...prev.visual.overlays, ...patch.overlays } : prev.visual.overlays,
-        },
+  // Offline energy/chorus analysis & smooth micro scene cuts
+  const analysis: AudioAnalysis = useMemo(() => {
+    if (!audioBuffer) {
+      return {
+        duration: 18,
+        energyCurve: new Array(180).fill(0.5),
+        highEnergyRegions: [{ start: 8, end: 15 }],
+        sceneCuts: [
+          { index: 0, start: 0, end: 3.2, isHighEnergy: false, videoIndex: 0, clipOffset: 0 },
+          { index: 1, start: 3.2, end: 7.0, isHighEnergy: false, videoIndex: 1, clipOffset: 1 },
+          { index: 2, start: 7.0, end: 9.8, isHighEnergy: true, videoIndex: 2, clipOffset: 0.5 },
+          { index: 3, start: 9.8, end: 12.6, isHighEnergy: true, videoIndex: 3, clipOffset: 1.5 },
+          { index: 4, start: 12.6, end: 15.2, isHighEnergy: true, videoIndex: 4, clipOffset: 0.8 },
+          { index: 5, start: 15.2, end: 18.0, isHighEnergy: false, videoIndex: 5, clipOffset: 0.4 },
+        ],
       };
-      if (activeJobId) {
-        fetch(`/api/jobs/${activeJobId}/timeline`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updated),
-        }).catch(() => {});
+    }
+    return analyzeAudioBuffer(audioBuffer, currentRate, VIDEO_CLIP_FILES.length, mix.seed);
+  }, [audioBuffer, currentRate, mix.seed]);
+
+  // Parsed Vietnamese lyric cues with 7 smooth alternating styles
+  const phrases = useMemo(() => {
+    return parseLyricsToCues(lyrics, analysis.duration, analysis.energyCurve, mix.seed);
+  }, [lyrics, analysis.duration, analysis.energyCurve, mix.seed]);
+
+  // Continuous Canvas Render Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const tick = () => {
+      const engine = audioEngineRef.current;
+      let t = previewTimeRef.current;
+
+      if (engine && engine.isPlaying()) {
+        t = engine.getCurrentTime(analysis.duration);
+        previewTimeRef.current = t;
+        engine.getFrequencyData(freqDataRef.current);
+
+        if (isExportingRef.current && analysis.duration > 0) {
+          setExportProgress(Math.min(99, Math.round((t / analysis.duration) * 100)));
+        }
+      } else {
+        freqDataRef.current.fill(0);
       }
-      return updated;
+
+      if (grainCanvasRef.current) {
+        renderCinematicFrame({
+          ctx,
+          timeSec: t,
+          analysis,
+          phrases,
+          mix,
+          hookTitle,
+          hookSubtitle,
+          videos: videoElemsRef.current,
+          freqData: freqDataRef.current,
+          showSafeZoneGuide: showSafeZone && !isExportingRef.current,
+          grainCanvas: grainCanvasRef.current,
+        });
+      }
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [analysis, phrases, mix, hookTitle, hookSubtitle, showSafeZone]);
+
+  const startAllVideos = () => {
+    videoElemsRef.current.forEach((v) => {
+      if (v.paused) {
+        v.play().catch(() => {});
+      }
     });
   };
 
-  const toggleOverlay = (key: keyof OverlaySettings) => {
-    const next = { ...overlays, [key]: !overlays[key] };
-    setOverlays(next);
-    applyLiveTimelinePatch({ overlays: next });
+  const pauseAllVideos = () => {
+    videoElemsRef.current.forEach((v) => {
+      if (!v.paused) v.pause();
+    });
   };
 
-  const toggleBackgroundMode = () => {
-    applyLiveTimelinePatch({ use_procedural_bg: !timeline.visual.use_procedural_bg });
+  const handleTogglePlay = async () => {
+    if (!audioBuffer || isExporting) return;
+    const engine = getAudioEngine();
+    if (engine.isPlaying()) {
+      engine.pause(analysis.duration);
+      pauseAllVideos();
+      setIsPlaying(false);
+    } else {
+      startAllVideos();
+      const startAt = previewTimeRef.current >= analysis.duration - 0.3 ? 0 : previewTimeRef.current;
+      await engine.play(audioBuffer, surroundPreset, startAt, () => {
+        setIsPlaying(false);
+        pauseAllVideos();
+        previewTimeRef.current = 0;
+      });
+      setIsPlaying(true);
+    }
   };
 
-  const handleFileSelect = (file: File | undefined) => {
+  // Switch surround preset seamlessly if currently playing
+  const handleSelectSurround = async (preset: SurroundPreset) => {
+    setSurroundPreset(preset);
+    const engine = audioEngineRef.current;
+    if (engine && engine.isPlaying() && audioBuffer) {
+      const t = engine.getCurrentTime(analysis.duration);
+      await engine.play(audioBuffer, preset, t, () => {
+        setIsPlaying(false);
+        pauseAllVideos();
+      });
+    }
+  };
+
+  const handleAudioUpload = async (file: File | undefined) => {
     if (!file) return;
-    setAudioFile(file);
+    setIsLoadingAudio(true);
     setErrorMsg(null);
+    setExportUrl(null);
+    try {
+      const engine = getAudioEngine();
+      engine.stop();
+      setIsPlaying(false);
+      previewTimeRef.current = 0;
+
+      const arrayBuf = await file.arrayBuffer();
+      const decoded = await engine.ctx.decodeAudioData(arrayBuf.slice(0));
+      setAudioBuffer(decoded);
+
+      const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      setTrackName(file.name);
+      if (cleanTitle) setHookTitle(cleanTitle);
+
+      // Automatically generate a fresh random cinematic mix on every new song upload!
+      setMix(generateRandomMix());
+    } catch {
+      setErrorMsg('Không đọc được file âm thanh này. Hãy thử file .mp3, .wav hoặc .m4a chuẩn.');
+    } finally {
+      setIsLoadingAudio(false);
+    }
   };
 
-  const handleProcessAudio = async () => {
-    if (!audioFile) {
-      setErrorMsg('Hãy bấm chọn hoặc kéo thả một file nhạc (.mp3/.wav) trước khi phân tích.');
+  const handleRandomizeMix = () => {
+    setMix(generateRandomMix());
+    previewTimeRef.current = 0;
+    const engine = audioEngineRef.current;
+    if (engine && engine.isPlaying() && audioBuffer) {
+      engine.play(audioBuffer, surroundPreset, 0, () => {
+        setIsPlaying(false);
+        pauseAllVideos();
+      });
+    }
+  };
+
+  /**
+   * Direct Client-Side Video + Spatial Surround Audio Export via Canvas captureStream + MediaRecorder.
+   * Works on mobile & desktop without any backend server!
+   */
+  const handleExportVideo = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !audioBuffer || isExporting) return;
+
+    if (typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+      setErrorMsg('Trình duyệt của bạn chưa hỗ trợ quay Canvas trực tiếp. Hãy mở bằng Chrome hoặc Safari bản mới nhất.');
       return;
     }
-    setIsProcessing(true);
+
     setErrorMsg(null);
-    setRenderStatus(null);
+    setExportUrl(null);
+    setIsExporting(true);
+    isExportingRef.current = true;
+    setExportProgress(1);
 
     try {
-      const fd = new FormData();
-      fd.append('audio', audioFile);
-      fd.append('lyrics', lyrics);
-      fd.append('audio_preset', audioPreset);
-      fd.append('slowed_speed', String(slowedSpeed));
-      fd.append('effect_density', effectDensity);
-      fd.append('fps', String(fps));
-      fd.append('whisper_model', whisperModel);
-      fd.append('skip_whisper', String(skipWhisper));
-      fd.append('film_grain', String(overlays.film_grain));
-      fd.append('vhs_scanlines', String(overlays.vhs_scanlines));
-      fd.append('cold_light_leaks', String(overlays.cold_light_leaks));
-      fd.append('letterbox', String(overlays.letterbox));
+      const engine = getAudioEngine();
+      engine.stop();
+      previewTimeRef.current = 0;
+      startAllVideos();
 
-      const res = await fetch('/api/process', { method: 'POST', body: fd });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(String(data.detail || 'Xử lý âm thanh thất bại'));
-      }
-      setActiveJobId(String(data.job_id));
-      setTimeline(data.timeline as TimelineData);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi kết nối Backend');
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  const handleRunDemo = async () => {
-    setIsProcessing(true);
-    setErrorMsg(null);
-    setRenderStatus(null);
-    try {
-      const qs = new URLSearchParams({
-        audio_preset: audioPreset,
-        effect_density: effectDensity,
-        fps: String(fps),
+      // Sync video playback starts cleanly
+      videoElemsRef.current.forEach((v) => {
+        try {
+          v.currentTime = 0;
+        } catch {
+          // ignore
+        }
       });
-      // Try GET first (works across strict preview proxies), fallback to POST if needed
-      let res = await fetch(`/api/demo?${qs.toString()}`);
-      if (!res.ok) {
-        const fd = new FormData();
-        fd.append('audio_preset', audioPreset);
-        fd.append('effect_density', effectDensity);
-        fd.append('fps', String(fps));
-        res = await fetch('/api/demo', { method: 'POST', body: fd });
-      }
-      const data = await parseJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(String(data.detail || 'Không thể tạo bản demo'));
-      }
-      const tl = data.timeline as TimelineData;
-      setActiveJobId(String(data.job_id));
-      setTimeline({
-        ...tl,
-        visual: { ...tl.visual, overlays },
+
+      const canvasStream = canvas.captureStream(30);
+      const audioTracks = engine.streamDestination.stream.getAudioTracks();
+      const combinedStream = new MediaStream([
+        ...canvasStream.getVideoTracks(),
+        ...audioTracks,
+      ]);
+
+      // Prefer MP4 on Safari/iOS/modern Chrome, fallback to WebM VP9/VP8
+      const mimeCandidates = [
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ];
+      const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const ext: 'mp4' | 'webm' = chosenMime.includes('mp4') ? 'mp4' : 'webm';
+      setExportExt(ext);
+
+      const recorder = new MediaRecorder(
+        combinedStream,
+        chosenMime ? { mimeType: chosenMime, videoBitsPerSecond: 4_500_000 } : { videoBitsPerSecond: 4_500_000 }
+      );
+
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      const stopPromise = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => {
+          resolve(new Blob(chunks, { type: chosenMime || 'video/webm' }));
+        };
       });
+
+      recorder.start(250);
+      setIsPlaying(true);
+
+      await engine.play(audioBuffer, surroundPreset, 0, () => {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      });
+
+      const blob = await stopPromise;
+      const url = URL.createObjectURL(blob);
+      setExportUrl(url);
+      setExportProgress(100);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Không thể tạo bản demo');
+      setErrorMsg(err instanceof Error ? err.message : 'Lỗi trong quá trình xuất video.');
     } finally {
-      setIsProcessing(false);
+      isExportingRef.current = false;
+      setIsExporting(false);
+      setIsPlaying(false);
+      pauseAllVideos();
     }
   };
-
-  const handleStartRender = async () => {
-    if (!activeJobId) {
-      setErrorMsg('Hãy bấm "Phân tích & Tạo Preview" hoặc "Demo 14s" trước khi xuất MP4.');
-      return;
-    }
-    setErrorMsg(null);
-    try {
-      await fetch(`/api/jobs/${activeJobId}/timeline`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(timeline),
-      }).catch(() => {});
-      const res = await fetch(`/api/jobs/${activeJobId}/render`, { method: 'POST' });
-      const data = (await parseJsonSafe(res)) as unknown as RenderStatus & { detail?: string };
-      if (!res.ok) {
-        throw new Error(data.detail || 'Không thể bắt đầu render');
-      }
-      setRenderStatus(data);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lỗi khi bắt đầu render');
-    }
-  };
-
-  const isRendering = renderStatus?.status === 'queued' || renderStatus?.status === 'rendering';
 
   return (
     <div className="studio-shell">
@@ -272,330 +374,281 @@ export const App: React.FC = () => {
           </div>
           <div>
             <h1>CineLyric Studio</h1>
-            <p>Dark Cold Cinematic 9:16 Music Video Engine — Local Web App</p>
+            <p>Dark Cold Cinematic 9:16 • Chạy trực tiếp trên điện thoại & web</p>
           </div>
         </div>
-
-        <div className="status-pills">
-          <span className={`pill ${health?.ffmpeg ? 'ok' : ''}`}>
-            <CheckCircle2 size={14} />
-            {health?.ffmpeg ? 'FFmpeg Ready' : 'Đang kết nối Backend...'}
-          </span>
-          <span className="pill ok">
-            <Video size={14} />
-            {health
-              ? health.video_assets_count > 0
-                ? `${health.video_assets_count} video nền miễn phí trong assets/videos/`
-                : 'Nền Procedural Dark Cold (assets/videos trống)'
-              : 'Đang quét assets...'}
-          </span>
-        </div>
+        <span className="badge">
+          <Video size={13} />
+          {videosReadyCount}/{VIDEO_CLIP_FILES.length} video 9:16 sắc nét sẵn sàng
+        </span>
       </header>
 
       <main className="studio-grid">
-        {/* LEFT COLUMN: Controls */}
-        <section className="panel">
-          {/* 1. Audio Input */}
-          <div className="section-block">
-            <div className="section-title">
-              <span>1. File nhạc đầu vào (.mp3 / .wav)</span>
-              <Music size={15} />
-            </div>
+        {/* TOP / LEFT ON MOBILE: Live 9:16 Cinema Preview & Export */}
+        <section className="panel preview-panel">
+          <div className="section-title" style={{ width: '100%', marginBottom: 0 }}>
+            <span>Xem trước 9:16 (An toàn TikTok/Reels)</span>
+            <span style={{ fontSize: 11, color: '#7dd3fc', textTransform: 'none' }}>
+              {COLOR_MOODS[mix.colorMood].name}
+            </span>
+          </div>
 
-            <div
-              className={`dropzone ${isDragging ? 'dragging' : ''}`}
-              style={{ position: 'relative' }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setIsDragging(false);
-                handleFileSelect(e.dataTransfer.files?.[0]);
-              }}
+          <div className="phone-frame">
+            <canvas
+              ref={canvasRef}
+              width={CANVAS_W}
+              height={CANVAS_H}
+              className="phone-canvas"
+            />
+          </div>
+
+          <div className="preview-controls">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!audioBuffer || isExporting}
+              onClick={handleTogglePlay}
             >
-              {/* Full-overlay native file input so clicking anywhere triggers native picker directly */}
-              <input
-                id="audio-upload-input"
-                type="file"
-                accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac"
-                style={{
-                  position: 'absolute',
-                  inset: 0,
-                  width: '100%',
-                  height: '100%',
-                  opacity: 0,
-                  cursor: 'pointer',
-                  zIndex: 2,
-                }}
-                onChange={(e) => {
-                  handleFileSelect(e.target.files?.[0]);
-                  e.target.value = '';
-                }}
-              />
-              <Upload size={22} color="#7dd3fc" />
-              <div className="dropzone-title">
-                {audioFile ? audioFile.name : 'Bấm vào đây hoặc kéo thả file nhạc (.mp3 / .wav)'}
-              </div>
-              <div className="dropzone-sub">
-                {audioFile
-                  ? `${(audioFile.size / (1024 * 1024)).toFixed(2)} MB — Sẵn sàng nâng cấp & bắt beat`
-                  : 'Hỗ trợ .mp3, .wav, .m4a, .flac — Hoặc bấm "Demo 14s" bên dưới để xem ngay'}
-              </div>
+              {isPlaying ? <Pause size={15} /> : <Play size={15} />}
+              {isPlaying ? 'Tạm dừng' : 'Phát thử'}
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-shuffle"
+              disabled={isExporting}
+              onClick={handleRandomizeMix}
+            >
+              <Shuffle size={15} />
+              Trộn ngẫu nhiên
+            </button>
+          </div>
+
+          <div className="meta-strip">
+            <div className="meta-box">
+              <div className="meta-label">Độ dài</div>
+              <div className="meta-val">{analysis.duration.toFixed(1)}s</div>
+            </div>
+            <div className="meta-box">
+              <div className="meta-label">Đoạn cắt</div>
+              <div className="meta-val">{analysis.sceneCuts.length} cảnh mượt</div>
+            </div>
+            <div className="meta-box">
+              <div className="meta-label">Cao trào</div>
+              <div className="meta-val">{analysis.highEnergyRegions.length} đoạn</div>
             </div>
           </div>
 
-          {/* 2. Optional Vietnamese Lyrics (Forced Alignment) */}
+          <button
+            type="button"
+            className="btn btn-render"
+            disabled={!audioBuffer || isExporting || isLoadingAudio}
+            onClick={handleExportVideo}
+          >
+            {isExporting ? <Loader2 size={16} /> : <Film size={16} />}
+            {isExporting
+              ? `Đang xuất video kèm âm thanh vòm (${exportProgress}%)...`
+              : 'Xuất Video 9:16 trực tiếp'}
+          </button>
+
+          {isExporting && (
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${exportProgress}%` }} />
+            </div>
+          )}
+
+          {exportUrl && (
+            <a
+              href={exportUrl}
+              download={`CineLyric_${hookTitle.replace(/\s+/g, '_') || 'DarkCold'}.${exportExt}`}
+              className="btn btn-primary"
+              style={{ width: '100%', maxWidth: 340, textDecoration: 'none' }}
+            >
+              <Download size={16} />
+              Tải video thành phẩm (.{exportExt.toUpperCase()}) về máy
+            </a>
+          )}
+
+          {!exportUrl && !isExporting && (
+            <div className="alert-info">
+              Bấm <strong>Trộn ngẫu nhiên</strong> để đổi màu phim, thứ tự 8 clip, kiểu chữ & sóng nhạc dưới tức thì!
+            </div>
+          )}
+        </section>
+
+        {/* CONTROLS COLUMN: Music, Hook 3s, Lyrics, Surround Audio, Visual Mix */}
+        <section className="panel">
+          {/* 1. Music Upload */}
           <div className="section-block">
             <div className="section-title">
-              <span>2. Lời bài hát tiếng Việt (Forced Alignment)</span>
-              <span style={{ fontSize: 11, color: '#7dd3fc', textTransform: 'none', letterSpacing: 0 }}>
-                {lyrics.trim() ? '✓ Khớp chính xác 100% lời đã dán' : 'Để trống = Whisper tự tách lời'}
+              <span>1. Chèn nhạc từ máy / điện thoại</span>
+              <Music size={14} />
+            </div>
+            <div className="dropzone">
+              <input
+                id="audio-upload-input"
+                type="file"
+                accept="audio/*,video/mp4,.mp3,.wav,.m4a,.aac,.ogg"
+                className="dropzone-input"
+                onChange={(e) => {
+                  handleAudioUpload(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              <Upload size={20} color="#7dd3fc" />
+              <div className="dropzone-title">
+                {isLoadingAudio ? 'Đang giải mã & phân tích cao trào...' : trackName}
+              </div>
+              <div className="dropzone-sub">
+                Chạm vào đây để chọn file .mp3 / .wav / .m4a (tự động trộn phong cách mới)
+              </div>
+            </div>
+            {errorMsg && <div className="alert-error">{errorMsg}</div>}
+          </div>
+
+          {/* 2. Hook 3s Đầu */}
+          <div className="section-block">
+            <div className="section-title">
+              <span>2. Hook 3 giây đầu (Vùng an toàn Social)</span>
+              <Sparkles size={14} />
+            </div>
+            <div className="grid-2" style={{ marginBottom: 8 }}>
+              <div className="field">
+                <label>Tiêu đề Hook 3s đầu</label>
+                <input
+                  type="text"
+                  className="input-text"
+                  value={hookTitle}
+                  onChange={(e) => setHookTitle(e.target.value)}
+                  placeholder="Nhập câu mở đầu ấn tượng..."
+                />
+              </div>
+              <div className="field">
+                <label>Hiệu ứng Hook</label>
+                <select
+                  className="select-input"
+                  value={mix.hookStyle}
+                  onChange={(e) => setMix((m) => ({ ...m, hookStyle: e.target.value as HookStyle }))}
+                >
+                  <option value="zoom_fade">Mờ dần & Phóng nhẹ</option>
+                  <option value="push_reveal">Đẩy lên mượt mà</option>
+                  <option value="soft_bounce">Nảy nhẹ nổi bật</option>
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label>Dòng phụ nhỏ phía trên Hook</label>
+              <input
+                type="text"
+                className="input-text"
+                value={hookSubtitle}
+                onChange={(e) => setHookSubtitle(e.target.value)}
+                placeholder="VD: DARK COLD EDITION"
+              />
+            </div>
+          </div>
+
+          {/* 3. Vietnamese Lyrics */}
+          <div className="section-block">
+            <div className="section-title">
+              <span>3. Dán lời bài hát tiếng Việt</span>
+              <span style={{ fontSize: 10.5, color: '#7dd3fc', textTransform: 'none' }}>
+                Hỗ trợ lời thường hoặc [00:12.5] LRC
               </span>
             </div>
             <textarea
               className="textarea"
-              placeholder={
-                'Dán lời bài hát tiếng Việt (mỗi câu 1 dòng) để Forced Alignment chính xác 100% không sai dấu...\n\nVí dụ:\nĐêm lạnh rơi trên phố vắng ánh đèn mờ\nGió cuốn đi từng ký ức không tên'
-              }
               value={lyrics}
               onChange={(e) => setLyrics(e.target.value)}
+              placeholder="Mỗi câu hát 1 dòng — tự động chia nhịp sau Hook 3s và đổi 7 kiểu chữ mượt mà..."
             />
           </div>
 
-          {/* 3. Audio Mastering Presets */}
+          {/* 4. Spatial Surround Audio */}
           <div className="section-block">
             <div className="section-title">
-              <span>3. Audio Enhancement & Mastering (-14 LUFS)</span>
-              <Sliders size={15} />
+              <span>4. Nâng cấp Âm thanh vòm (Surround 3D / 8D)</span>
+              <Headphones size={14} />
             </div>
-            <div className="preset-grid">
-              {AUDIO_PRESETS.map((p) => (
+            <div className="preset-list">
+              {SURROUND_PRESETS.map((p) => (
                 <button
                   key={p.key}
                   type="button"
-                  className={`preset-card ${audioPreset === p.key ? 'active' : ''}`}
-                  onClick={() => setAudioPreset(p.key)}
+                  className={`preset-card ${surroundPreset === p.key ? 'active' : ''}`}
+                  onClick={() => handleSelectSurround(p.key)}
                 >
                   <div className="preset-name">{p.name}</div>
                   <div className="preset-desc">{p.desc}</div>
                 </button>
               ))}
             </div>
-
-            {audioPreset === 'slowed_reverb' && (
-              <div style={{ marginTop: 12 }}>
-                <label style={{ fontSize: 12, color: '#bae6fd', display: 'block', marginBottom: 4 }}>
-                  Tốc độ Slowed: <strong>{slowedSpeed.toFixed(2)}x</strong> (tự động đồng bộ lại timestamps)
-                </label>
-                <input
-                  type="range"
-                  min={0.88}
-                  max={0.92}
-                  step={0.01}
-                  value={slowedSpeed}
-                  onChange={(e) => setSlowedSpeed(parseFloat(e.target.value))}
-                  style={{ width: '100%', accentColor: '#38bdf8' }}
-                />
-              </div>
-            )}
           </div>
 
-          {/* 4. Visual Style, Overlays & Render Settings */}
+          {/* 5. Bottom Music Visualizer, Film Grain & Color Mood */}
           <div className="section-block">
             <div className="section-title">
-              <span>4. Mật độ hiệu ứng & Lớp phủ chất phim</span>
-              <Sparkles size={15} />
+              <span>5. Sóng nhạc ở dưới, Nhiễu phim & Tông màu</span>
+              <ShieldCheck size={14} />
             </div>
-
-            <div className="control-row" style={{ marginBottom: 12 }}>
+            <div className="grid-2" style={{ marginBottom: 8 }}>
               <div className="field">
-                <label>Mật độ hiệu ứng</label>
+                <label>Hiệu ứng nghe nhạc ở dưới</label>
                 <select
                   className="select-input"
-                  value={effectDensity}
-                  onChange={(e) => {
-                    const val = e.target.value as EffectDensity;
-                    setEffectDensity(val);
-                    applyLiveTimelinePatch({ effect_density: val });
-                  }}
+                  value={mix.visualizer}
+                  onChange={(e) => setMix((m) => ({ ...m, visualizer: e.target.value as VisualizerStyle }))}
                 >
-                  <option value="subtle">Nhẹ nhàng (Subtle)</option>
-                  <option value="balanced">Cân bằng (Balanced)</option>
-                  <option value="intense">Mạnh / Drop cao (Intense)</option>
+                  {Object.entries(VISUALIZER_LABELS).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </div>
-
               <div className="field">
-                <label>Khung hình (FPS)</label>
+                <label>Chế độ nhiễu phim & ánh sáng</label>
                 <select
                   className="select-input"
-                  value={fps}
-                  onChange={(e) => {
-                    const val = Number(e.target.value) as 30 | 60;
-                    setFps(val);
-                    applyLiveTimelinePatch({}, val);
-                  }}
+                  value={mix.filmTexture}
+                  onChange={(e) => setMix((m) => ({ ...m, filmTexture: e.target.value as FilmTextureMode }))}
                 >
-                  <option value={30}>30 fps (Nhanh)</option>
-                  <option value={60}>60 fps (Siêu mượt)</option>
-                </select>
-              </div>
-
-              <div className="field">
-                <label>Whisper Model</label>
-                <select
-                  className="select-input"
-                  value={whisperModel}
-                  onChange={(e) => setWhisperModel(e.target.value as 'base' | 'small' | 'medium')}
-                >
-                  <option value="base">base (Nhanh)</option>
-                  <option value="small">small (Khuyên dùng)</option>
-                  <option value="medium">medium (Chuẩn nhất)</option>
+                  {Object.entries(FILM_TEXTURE_LABELS).map(([k, label]) => (
+                    <option key={k} value={k}>
+                      {label}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
 
-            <div className="toggle-grid">
-              {(
-                [
-                  ['film_grain', 'Film Grain 35mm'],
-                  ['vhs_scanlines', 'VHS / Scanlines'],
-                  ['cold_light_leaks', 'Cold Light Leaks'],
-                  ['letterbox', 'Viền đen Letterbox'],
-                ] as Array<[keyof OverlaySettings, string]>
-              ).map(([key, label]) => (
+            <div className="grid-2">
+              <div className="field">
+                <label>Tông màu Tối lạnh</label>
+                <select
+                  className="select-input"
+                  value={mix.colorMood}
+                  onChange={(e) => setMix((m) => ({ ...m, colorMood: e.target.value as ColorMood }))}
+                >
+                  {Object.entries(COLOR_MOODS).map(([k, val]) => (
+                    <option key={k} value={k}>
+                      {val.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Khung vùng an toàn Social</label>
                 <button
-                  key={key}
                   type="button"
-                  className={`toggle-chip ${overlays[key] ? 'on' : ''}`}
-                  onClick={() => toggleOverlay(key)}
+                  className={`toggle-chip ${showSafeZone ? 'on' : ''}`}
+                  onClick={() => setShowSafeZone((v) => !v)}
                 >
-                  <span>{label}</span>
-                  <span>{overlays[key] ? 'BẬT' : 'TẮT'}</span>
+                  <span>Hiện khung Safe Zone</span>
+                  <span>{showSafeZone ? 'BẬT' : 'TẮT'}</span>
                 </button>
-              ))}
-            </div>
-
-            {timeline.video_segments.length > 0 && (
-              <button
-                type="button"
-                className={`toggle-chip ${!timeline.visual.use_procedural_bg ? 'on' : ''}`}
-                style={{ width: '100%', marginTop: 8 }}
-                onClick={toggleBackgroundMode}
-              >
-                <span>Nguồn nền: {timeline.visual.use_procedural_bg ? 'Procedural Sương khói' : 'Video thực tế (Mixkit)'}</span>
-                <span>ĐỔI NỀN</span>
-              </button>
-            )}
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                marginTop: 12,
-                fontSize: 12,
-                color: '#8fa8be',
-                cursor: 'pointer',
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={skipWhisper}
-                onChange={(e) => setSkipWhisper(e.target.checked)}
-                style={{ accentColor: '#38bdf8' }}
-              />
-              Chế độ test nhanh theo nhịp (bỏ qua tải model Whisper, dùng chia nhịp tự động cho lời đã dán)
-            </label>
-          </div>
-
-          {errorMsg && <div className="alert-error">{errorMsg}</div>}
-
-          <div className="actions-row">
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={isProcessing}
-              onClick={handleProcessAudio}
-            >
-              {isProcessing ? <Loader2 size={16} /> : <Sparkles size={16} />}
-              {isProcessing ? 'Đang xử lý nhạc & khớp lời...' : 'Phân tích & Tạo Preview'}
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={isProcessing}
-              onClick={handleRunDemo}
-              title="Tạo ngay track 14s có beat, nhạc & lời tiếng Việt trên nền video thật"
-            >
-              Demo 14s
-            </button>
-          </div>
-        </section>
-
-        {/* RIGHT COLUMN: Live 9:16 Remotion Preview & MP4 Export */}
-        <section className="panel preview-panel">
-          <div className="section-title" style={{ width: '100%', marginBottom: 0 }}>
-            <span>Preview trực tiếp (9:16 • 1080×1920)</span>
-            <span style={{ fontSize: 11, color: '#7dd3fc', textTransform: 'none' }}>
-              {activeJobId ? `Job: ${activeJobId}` : 'Video mẫu (4 cảnh Mixkit)'}
-            </span>
-          </div>
-
-          <PreviewPlayer timeline={timeline} />
-
-          <div style={{ width: '100%', marginTop: 6 }}>
-            <button
-              type="button"
-              className="btn btn-render"
-              disabled={!activeJobId || isRendering || isProcessing}
-              onClick={handleStartRender}
-            >
-              {isRendering ? <Loader2 size={17} /> : <Film size={17} />}
-              {isRendering
-                ? `Đang xuất MP4 (${renderStatus?.progress ?? 0}%)...`
-                : 'Xuất Video MP4 (1080×1920)'}
-            </button>
-
-            {renderStatus && renderStatus.status !== 'idle' && (
-              <div style={{ marginTop: 12 }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    fontSize: 12,
-                    color: '#bae6fd',
-                    marginBottom: 6,
-                  }}
-                >
-                  <span>{renderStatus.message}</span>
-                  <span>{renderStatus.progress}%</span>
-                </div>
-                <div className="progress-track">
-                  <div className="progress-fill" style={{ width: `${renderStatus.progress}%` }} />
-                </div>
-
-                {renderStatus.status === 'completed' && renderStatus.output_url && (
-                  <a
-                    href={renderStatus.output_url}
-                    download={`cinelyric_${activeJobId}.mp4`}
-                    className="btn btn-secondary"
-                    style={{ width: '100%', marginTop: 12, textDecoration: 'none' }}
-                  >
-                    <Download size={16} />
-                    Tải xuống video MP4 hoàn chỉnh
-                  </a>
-                )}
-
-                {renderStatus.status === 'failed' && renderStatus.error && (
-                  <div className="alert-error">{renderStatus.error}</div>
-                )}
               </div>
-            )}
+            </div>
           </div>
         </section>
       </main>

@@ -9,14 +9,13 @@ node_modules/
 dist/
 .vite/
 
-# Runtime outputs & user media
+# Runtime outputs & large raw assets
 workspace/*
 !workspace/.gitkeep
 assets/videos/*.mp4
 assets/videos/*.mov
 assets/videos/*.webm
 assets/videos/*.mkv
-*.mp4
 *.wav
 *.mp3
 .DS_Store
